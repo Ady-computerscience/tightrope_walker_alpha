@@ -13,7 +13,11 @@ func _initialize() -> void:
 
 func _process(_delta: float) -> bool:
 	frames += 1
-	if frames < 3:
+	if frames == 1:
+		# Headless runs start with a tiny square window. Use the project's default
+		# window size so on-screen positions are checked at the shape players see.
+		get_root().size = Vector2i(1152, 648)
+	if frames < 4:
 		return false
 	var game := current_scene
 	if game == null or game.get("rules") == null or game.get("hud") == null:
@@ -348,7 +352,7 @@ func _process(_delta: float) -> bool:
 		quit(1)
 		return true
 	var sfx: Dictionary = game.get("_sfx")
-	if sfx.size() != 10 or game.get_node_or_null("Side Cue") == null or (game.get_node_or_null("Side Cue") as AudioStreamPlayer3D).attenuation_model != AudioStreamPlayer3D.ATTENUATION_DISABLED:
+	if sfx.size() != 11 or not sfx.has("warning") or game.get_node_or_null("Side Cue") == null or (game.get_node_or_null("Side Cue") as AudioStreamPlayer3D).attenuation_model != AudioStreamPlayer3D.ATTENUATION_DISABLED:
 		printerr("FAIL: sound effect players or the positional side cue are missing: %d" % sfx.size())
 		quit(1)
 		return true
@@ -378,6 +382,34 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: Space is not mapped to intro skip, fall skip, and in-game release")
 		quit(1)
 		return true
+	# Leaving the title opens the story screen. The run does not start yet. (An action
+	# pressed through Input stays "just pressed" for this whole test frame, so the
+	# screens are advanced by calling the game directly.)
+	game.call("_show_story")
+	var story_screen: PanelContainer = hud.get("_story")
+	if game.get("mode") != "story" or title_screen.visible or story_screen == null or not story_screen.visible or not hud.call("is_story_visible"):
+		printerr("FAIL: Space on the title screen did not open the story screen")
+		quit(1)
+		return true
+	var story_text := story_screen.find_child("Story Text", true, false) as Label
+	if story_text == null or not story_text.text.contains("Otto") or not story_text.text.contains("wire walker") or not story_text.text.contains("granddaughter") or not story_text.text.contains("far rooftop"):
+		printerr("FAIL: the story screen does not say who the stuntman is and why he is crossing")
+		quit(1)
+		return true
+	if not is_equal_approx(story_screen.offset_left, maxf(0.0, GameHUD.TOP_BANNER_RIGHT + GameHUD.TITLE_BANNER_GAP - (get_root().get_visible_rect().size.x - GameHUD.STORY_PANEL_WIDTH) * 0.5)):
+		printerr("FAIL: the story screen was not shifted clear of the status banner")
+		quit(1)
+		return true
+	game.set("intro_elapsed", 60.0)
+	game.call("_process", 0.1)
+	if game.get("mode") != "story" or not game.get("practice_pending"):
+		printerr("FAIL: the story screen moved on without the player")
+		quit(1)
+		return true
+	if not _has_key_action("skip_practice", KEY_ENTER):
+		printerr("FAIL: Enter is not mapped to skipping the practice")
+		quit(1)
+		return true
 	var intro_camera_position := camera.position
 	var start_view_position: Vector3 = game.get("walker").position + Vector3(7.0, 5.5, 15.0)
 	game.call("_start_intro_skip")
@@ -396,12 +428,144 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: intro skip did not land at the start without taking a step")
 		quit(1)
 		return true
-	if title_screen.visible:
-		printerr("FAIL: title screen stayed up after the run started")
+	if title_screen.visible or story_screen.visible:
+		printerr("FAIL: title or story screen stayed up after the intro")
 		quit(1)
 		return true
+
+	# The first start opens the practice level: one lesson at a time, low stakes.
+	var practice_rules: TightropeRules = game.get("rules")
+	var lesson_panel: PanelContainer = hud.get("_lesson")
+	var lesson_prompt: Label = hud.get("_lesson_prompt")
+	var lesson_header: Label = hud.get("_lesson_header")
+	var lean_arrows: Control = hud.get("_lean_arrows")
+	var fall_card: PanelContainer = hud.get("_fall_card")
+	var best_marker: Node3D = game.get("best_marker")
+	if not practice_rules.practice or practice_rules.lesson_kind() != "step" or opening_toast.text != "PRACTICE" or opening_toast.get_theme_font_size("font_size") != 34 or game.get("practice_pending"):
+		printerr("FAIL: the first start did not open the practice level")
+		quit(1)
+		return true
+	game.call("_process", 1.0 / 60.0)
+	var practice_progress: Label = hud.get("_progress")
+	var practice_stage: Label = hud.get("_stage")
+	if not lesson_panel.visible or not lesson_prompt.text.contains("Press W, then O") or not lesson_prompt.text.contains("3 steps") or lesson_header.text != "PRACTICE 1 / 5     STEPPING":
+		printerr("FAIL: the stepping lesson prompt does not say what to do and which keys to use: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	if practice_progress.text != "PRACTICE     LESSON 1 / 5" or practice_stage.text != "STEPPING" or (hud.get("_run_timer") as Label).text != "" or (hud.get("_wire_gauge_panel") as PanelContainer).visible:
+		printerr("FAIL: the status banner does not show the practice lesson")
+		quit(1)
+		return true
+	for foot in ["left", "right", "left"]:
+		practice_rules.time += 0.5
+		game.call("_step", foot)
+		game.call("_update_step", 1.0)
+	practice_rules.tilt = 0.9
+	practice_rules.tilt_vel = 2.0
+	game.call("_process", 1.0 / 60.0)
+	if practice_rules.step != 3 or not practice_rules.on_rope or practice_rules.state != "walking" or practice_rules.lesson_pause <= 0.0 or opening_toast.text != "PASS":
+		printerr("FAIL: three steps did not finish the stepping lesson safely: step=%d state=%s toast=%s" % [practice_rules.step, practice_rules.state, opening_toast.text])
+		quit(1)
+		return true
+	game.call("_update_guidance")
+	if not lesson_prompt.text.contains("Well done") or not lesson_prompt.text.contains("balance"):
+		printerr("FAIL: the pause between lessons does not name the next lesson: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	practice_rules.lesson_pause = 0.01
+	game.call("_process", 0.05)
+	if practice_rules.lesson_kind() != "balance" or opening_toast.text != "BALANCE" or opening_toast.get_theme_font_size("font_size") != 34:
+		printerr("FAIL: the balance lesson did not start with its title")
+		quit(1)
+		return true
+	game.call("_update_guidance")
+	if not lesson_prompt.text.contains("Q (left)") or not lesson_prompt.text.contains("P (right)") or not lesson_prompt.text.contains("5 seconds"):
+		printerr("FAIL: the balance prompt does not name the keys and the time: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	# A practice fall is short and puts the player back at the same step.
+	practice_rules.tilt = 0.99
+	practice_rules.tilt_vel = 2.0
+	game.call("_process", 1.0 / 60.0)
+	if practice_rules.state != "falling" or fall_card.visible:
+		printerr("FAIL: the practice fall did not start, or it showed the run's fall card")
+		quit(1)
+		return true
+	for tick in 12:
+		if practice_rules.state == "walking":
+			break
+		game.call("_process", 0.1)
+	if practice_rules.state != "walking" or practice_rules.step != 3 or not practice_rules.on_rope or not is_equal_approx(game.get("visual_z"), Rules.step_z(1, 3)) or opening_toast.text != "TRY AGAIN" or game.get("walker").position.y < 40.0:
+		printerr("FAIL: a practice fall did not put the player back where they were: state=%s step=%d toast=%s" % [practice_rules.state, practice_rules.step, opening_toast.text])
+		quit(1)
+		return true
+	# Gust lesson: the prompt names the side and the key, and the arrows show the way.
+	practice_rules.lesson = 2
+	practice_rules.lesson_progress = 0.0
+	practice_rules.lesson_pause = 0.0
+	game.set("_lesson_note_timer", 0.0)
+	practice_rules.wind_phase = "cue"
+	practice_rules.wind_timer = Rules.WIND_CUE_DURATION
+	practice_rules.wind_flag_side = -1
+	practice_rules.wind_dir = 1
+	game.call("_update_guidance")
+	if not lesson_prompt.text.contains("Flag on the LEFT") or not lesson_prompt.text.contains("lean RIGHT") or lean_arrows.visible:
+		printerr("FAIL: the gust cue prompt is wrong or the arrows showed before the answer opened: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	practice_rules.wind_phase = "react"
+	practice_rules.wind_timer = Rules.WIND_RESPONSE_TIME - 0.2
+	game.call("_update_guidance")
+	if lesson_prompt.text != "Lean RIGHT now: press P!" or not lean_arrows.visible or hud.get("_lean_direction") != 1 or not is_equal_approx(hud.get("_lean_strength"), 1.0):
+		printerr("FAIL: the practice gust did not show the key and full-strength arrows pointing away from the flag: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	var arrow_anchor: Vector2 = hud.get("_lean_anchor")
+	var walker_on_screen := camera.unproject_position(game.get("walker").global_position + Vector3(0.0, 1.9, 0.0))
+	if arrow_anchor.distance_to(walker_on_screen) > 1.0:
+		printerr("FAIL: the lean arrows are not anchored beside the stuntman")
+		quit(1)
+		return true
+	practice_rules.wind_phase = "rest"
+	practice_rules.lesson = 3
+	practice_rules.bird_phase = "warn"
+	practice_rules.bird_timer = Rules.BIRD_WARN - 0.2
+	practice_rules.bird_dir = -1
+	practice_rules.bird_dirs = [1, -1, 1]
+	game.call("_update_guidance")
+	if lesson_prompt.text != "The centre bird points LEFT: press Q now!" or not lean_arrows.visible or hud.get("_lean_direction") != -1:
+		printerr("FAIL: the practice birds did not show the key and arrows toward the centre bird: %s" % lesson_prompt.text)
+		quit(1)
+		return true
+	practice_rules.bird_phase = "rest"
+	practice_rules.lesson = 4
+	practice_rules.tension = Rules.TENSION_WARNING_START + 0.05
+	game.call("_update_guidance")
+	game.call("_update_hud")
+	var tension_callout: PanelContainer = hud.get("_tension_callout")
+	var tension_callout_text: Label = hud.get("_tension_callout_text")
+	if lesson_prompt.text != "Press SPACE to release the tension." or not tension_callout.visible or tension_callout_text.text != "SPACE: release tension" or not (hud.get("_wire_gauge_panel") as PanelContainer).visible or practice_stage.text != "WIRE TENSION":
+		printerr("FAIL: the tension lesson did not show the prompt, the callout and the gauge")
+		quit(1)
+		return true
+	practice_rules.tension = 0.0
+	practice_rules.lesson = 1
+	# Leaving the practice (Enter) starts the real run from the first tower.
+	game.call("_leave_practice")
+	game.call("_process", 1.0 / 60.0)
+	if (game.get("rules") as TightropeRules).practice or game.get("rules") == practice_rules or lesson_panel.visible or lean_arrows.visible or tension_callout.visible or game.get("rules").step != 0 or game.get("rules").time > 0.1 or not is_equal_approx(game.get("visual_z"), Rules.step_z(1, 0)):
+		printerr("FAIL: Enter did not leave the practice for a fresh run")
+		quit(1)
+		return true
+	if (hud.get("_progress") as Label).text.begins_with("PRACTICE") or practice_stage.text != "WIND":
+		printerr("FAIL: the status banner still shows the practice after it ended")
+		quit(1)
+		return true
+	game.set("camera_position", start_view_position)
+	game.set("camera_look", game.get("walker").position + Vector3(0.0, 1.0, -12.0))
+	game.call("_update_camera", 0.0)
 	if opening_caption.visible or not opening_toast.visible or opening_toast.text != "TOWER 1: Wind" or opening_toast.get_theme_font_size("font_size") != 34 or opening_toast.horizontal_alignment != HORIZONTAL_ALIGNMENT_CENTER or opening_toast.offset_top <= GameHUD.TOP_BANNER_TOP_MARGIN + GameHUD.TOP_BANNER_HEIGHT:
-		printerr("FAIL: stage one title was not centered below the HUD after the intro")
+		printerr("FAIL: stage one title was not centered below the HUD after the practice")
 		quit(1)
 		return true
 	var startup_rules: TightropeRules = game.get("rules")
@@ -415,11 +579,34 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: Quaternius flag did not use the city palette")
 		quit(1)
 		return true
+	var flag_cloth := gust_flag_mesh.get_surface_override_material(1) as StandardMaterial3D
+	var flag_outline := flag_cloth.next_pass as StandardMaterial3D
+	if not flag_cloth.emission_enabled or not emissive_materials.any(func(entry: Dictionary) -> bool: return entry["material"] == flag_cloth) or flag_outline == null or flag_outline.cull_mode != BaseMaterial3D.CULL_FRONT or not flag_outline.grow or flag_outline.shading_mode != BaseMaterial3D.SHADING_MODE_UNSHADED or not halo_materials.any(func(entry: Dictionary) -> bool: return entry["material"] == flag_outline):
+		printerr("FAIL: the gust flag has no night emission or no bright outline registered with the atmosphere")
+		quit(1)
+		return true
+	var day_flag_glow := flag_cloth.emission_energy_multiplier
+	var day_outline_alpha := flag_outline.albedo_color.a
+	startup_rules.tower = 3
+	game.call("_update_atmosphere", 5.0)
+	if flag_cloth.emission_energy_multiplier <= day_flag_glow * 5.0 or flag_cloth.emission_energy_multiplier < 0.8 or flag_outline.albedo_color.a < 0.99 or day_outline_alpha > 0.1:
+		printerr("FAIL: the gust flag does not light up with a bright outline at night: day %f night %f outline %f" % [day_flag_glow, flag_cloth.emission_energy_multiplier, flag_outline.albedo_color.a])
+		quit(1)
+		return true
+	startup_rules.tower = 1
+	game.set("_sky_stage", 0.0)
+	game.call("_update_atmosphere", 0.0)
 	startup_rules.on_rope = true
 	startup_rules.wind_phase = "cue"
 	startup_rules.wind_timer = Rules.WIND_CUE_DURATION - 0.05
 	startup_rules.wind_flag_side = -1
 	game.call("_update_gust_visual")
+	var stuntman_x := camera.unproject_position(game.get("walker").global_position + Vector3(0.0, 1.9, 0.0)).x
+	var left_flag_x := camera.unproject_position(gust_flag.global_position).x
+	if not is_equal_approx(gust_flag.rotation.y, PI) or left_flag_x >= stuntman_x:
+		printerr("FAIL: a flag on the left does not stand left of the stuntman with its cloth pointing left")
+		quit(1)
+		return true
 	game.call("_update_reaction_timer")
 	game.call("_update_snowfall")
 	game.call("_update_camera", 0.1)
@@ -441,6 +628,63 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: gust flag did not appear on the right during the cue")
 		quit(1)
 		return true
+	var right_flag_x := camera.unproject_position(gust_flag.global_position).x
+	if not is_zero_approx(gust_flag.rotation.y) or right_flag_x <= stuntman_x or absf((right_flag_x - stuntman_x) - (stuntman_x - left_flag_x)) > 1.0:
+		printerr("FAIL: the flag is not the same distance to either side of the stuntman with its cloth pointing away: left %f stuntman %f right %f" % [left_flag_x, stuntman_x, right_flag_x])
+		quit(1)
+		return true
+	var pole_tip_x := camera.unproject_position(game.get("pole").to_global(Vector3(0.0, -6.5, 0.0))).x
+	if right_flag_x <= pole_tip_x:
+		printerr("FAIL: the flag does not stand outside the balance pole tip: flag %f tip %f" % [right_flag_x, pole_tip_x])
+		quit(1)
+		return true
+	# Lean arrows: only while the answer is open, away from the flag, fading by crossing.
+	game.call("_update_guidance")
+	if lean_arrows.visible:
+		printerr("FAIL: lean arrows showed during the flag cue, before the answer opened")
+		quit(1)
+		return true
+	startup_rules.wind_phase = "react"
+	startup_rules.wind_timer = Rules.WIND_RESPONSE_TIME - 0.1
+	game.call("_update_guidance")
+	if not lean_arrows.visible or hud.get("_lean_direction") != -1 or not is_equal_approx(hud.get("_lean_strength"), 1.0) or lesson_panel.visible:
+		printerr("FAIL: the first crossing did not show full lean arrows pointing away from the flag")
+		quit(1)
+		return true
+	startup_rules.tower = 2
+	game.call("_update_guidance")
+	if lean_arrows.visible:
+		printerr("FAIL: second-crossing arrows did not wait before showing")
+		quit(1)
+		return true
+	startup_rules.wind_timer = Rules.WIND_RESPONSE_TIME - 0.5
+	game.call("_update_guidance")
+	if not lean_arrows.visible or not is_equal_approx(hud.get("_lean_strength"), 0.5):
+		printerr("FAIL: second-crossing arrows are not shown late and at half strength")
+		quit(1)
+		return true
+	startup_rules.wind_phase = "rest"
+	startup_rules.bird_phase = "warn"
+	startup_rules.bird_timer = Rules.BIRD_WARN - 0.5
+	startup_rules.bird_dir = 1
+	game.call("_update_guidance")
+	if not lean_arrows.visible or hud.get("_lean_direction") != 1:
+		printerr("FAIL: bird arrows do not point the way the centre bird points")
+		quit(1)
+		return true
+	startup_rules.tower = 3
+	game.call("_update_guidance")
+	if lean_arrows.visible:
+		printerr("FAIL: lean arrows did not fade out by the last crossing")
+		quit(1)
+		return true
+	startup_rules.bird_phase = "rest"
+	startup_rules.bird_timer = 9.0
+	startup_rules.tower = 1
+	startup_rules.wind_phase = "cue"
+	startup_rules.wind_timer = Rules.WIND_CUE_DURATION - 0.12
+	game.call("_update_gust_visual")
+	game.call("_update_guidance")
 	startup_rules.wind_phase = "react"
 	startup_rules.wind_dir = 1
 	startup_rules.wind_flag_side = -1
@@ -725,6 +969,15 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: elderly walker or remaining rooftop decorations did not load")
 		quit(1)
 		return true
+	var finish_tower := towers.get_child(Rules.TOWER_COUNT) as Node3D
+	var finish_roof := finish_tower.get_node("Walkable Roof") as MeshInstance3D
+	var finish_roof_size := (finish_roof.mesh as BoxMesh).size
+	for decoration in decorations.get_children():
+		var offset: Vector3 = (decoration as Node3D).global_position - finish_roof.global_position
+		if absf(offset.x) > finish_roof_size.x * 0.5 - 0.5 or absf(offset.z) > finish_roof_size.z * 0.5 - 0.5 or absf(offset.y) > 1.0:
+			printerr("FAIL: the bench and presents are not standing on the finish roof: %s" % offset)
+			quit(1)
+			return true
 	var model: Node3D = game.get("walker_model")
 	if model.scene_file_path != "res://assets/grab3d/elderly-man-rigged.glb":
 		printerr("FAIL: walker did not load the new elderly-man asset")
@@ -910,7 +1163,36 @@ func _process(_delta: float) -> bool:
 		printerr("FAIL: wire countdown appeared before the tension warning range")
 		quit(1)
 		return true
+	var warning_sound := sfx["warning"] as AudioStreamPlayer
+	warning_sound.stop()
+	run.tension = Rules.TENSION_WARNING_START - 0.01
+	game.call("_update_guidance")
+	if tension_callout.visible or warning_sound.playing:
+		printerr("FAIL: the tension warning showed or sounded before the yellow range")
+		quit(1)
+		return true
+	# Check the placement from the normal follow view, then put the camera back.
+	var follow_camera_position: Vector3 = game.get("camera_position")
+	var follow_camera_look: Vector3 = game.get("camera_look")
+	var follow_camera_transform := camera.global_transform
+	game.call("_update_camera", 30.0)
+	run.tension = Rules.TENSION_WARNING_START + 0.01
+	game.call("_update_guidance")
+	var stuntman_on_screen := camera.unproject_position(game.get("walker").global_position + Vector3(0.0, 1.9, 0.0))
+	var callout_rect := tension_callout.get_global_rect()
+	if not tension_callout.visible or tension_callout_text.text != "SPACE: release tension" or not warning_sound.playing or tension_callout.position.x <= stuntman_on_screen.x or tension_callout.position.x > stuntman_on_screen.x + 120.0 or absf(tension_callout.position.y - stuntman_on_screen.y) > 120.0 or not get_root().get_visible_rect().encloses(callout_rect) or callout_rect.intersects(gauge_rect):
+		printerr("FAIL: the yellow range did not show the tension warning beside the stuntman with a warning sound: %s %s" % [tension_callout.position, stuntman_on_screen])
+		quit(1)
+		return true
+	game.set("camera_position", follow_camera_position)
+	game.set("camera_look", follow_camera_look)
+	camera.global_transform = follow_camera_transform
 	run.tension = Rules.TENSION_COUNTDOWN_START
+	game.call("_update_guidance")
+	if not tension_callout.visible or tension_callout_text.text != "PRESS SPACE NOW!" or lean_arrows.visible:
+		printerr("FAIL: the red range did not tell the player to press Space now")
+		quit(1)
+		return true
 	game.call("_update_hud")
 	game.call("_update_reaction_timer")
 	if not step_control.visible or not space_control.visible or space_control.text != "SPACE: release wire tension" or space_control.get_global_rect().end.y > banner.get_global_rect().end.y:
@@ -918,11 +1200,13 @@ func _process(_delta: float) -> bool:
 		quit(1)
 		return true
 	game.call("_toggle_pause")
-	if space_control.visible or not step_control.visible:
-		printerr("FAIL: Space release prompt remained available while paused")
+	game.call("_update_guidance")
+	if space_control.visible or not step_control.visible or tension_callout.visible:
+		printerr("FAIL: Space release prompt or the tension warning remained available while paused")
 		quit(1)
 		return true
 	game.call("_toggle_pause")
+	game.call("_update_guidance")
 	if not space_control.visible:
 		printerr("FAIL: Space release prompt did not return after unpausing")
 		quit(1)
@@ -977,6 +1261,49 @@ func _process(_delta: float) -> bool:
 	game.call("_process", 0.1)
 	if run.fall_reason != "snap" or toast.text != "FAIL" or wire_timer.visible or space_control.text != "SPACE: respawn":
 		printerr("FAIL: snapped wire tension did not show FAIL and clear its countdown")
+		quit(1)
+		return true
+	game.call("_restart")
+	var warned_rules: TightropeRules = game.get("rules")
+	warned_rules.tower = 2
+	warned_rules.step = 3
+	warned_rules.on_rope = true
+	warned_rules.bird_phase = "approach"
+	warned_rules.bird_timer = Rules.BIRD_APPROACH
+	warning_sound.stop()
+	game.set("_bird_warning_played", false)
+	game.call("_update_guidance")
+	if warning_sound.playing:
+		printerr("FAIL: the bird warning sounded as soon as the birds appeared")
+		quit(1)
+		return true
+	warned_rules.bird_timer = 0.4
+	game.call("_update_guidance")
+	if not warning_sound.playing or not game.get("_bird_warning_played"):
+		printerr("FAIL: no warning sound just before the birds arrived")
+		quit(1)
+		return true
+	var tension_row_found := false
+	for found in title_screen.find_children("*", "Label", true, false):
+		tension_row_found = tension_row_found or (found as Label).text.contains("If the needle runs through red, the wire snaps.")
+	if not tension_row_found:
+		printerr("FAIL: the title screen does not say when the wire snaps")
+		quit(1)
+		return true
+	var practice_button := hud.get_child(0).find_child("Practice Button", true, false) as Button
+	if practice_button == null:
+		printerr("FAIL: the pause menu has no practice button")
+		quit(1)
+		return true
+	game.call("_toggle_pause")
+	practice_button.pressed.emit()
+	if not (game.get("rules") as TightropeRules).practice or game.get("paused") or (hud.get("_paused") as Control).visible or opening_toast.text != "PRACTICE":
+		printerr("FAIL: the pause menu's practice button did not start the practice level")
+		quit(1)
+		return true
+	game.call("_restart")
+	if (game.get("rules") as TightropeRules).practice or opening_toast.text != "TOWER 1: Wind":
+		printerr("FAIL: restart during practice did not begin the run")
 		quit(1)
 		return true
 	print("PASS: main scene initializes and step action works")

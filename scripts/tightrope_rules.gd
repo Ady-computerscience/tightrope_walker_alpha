@@ -37,8 +37,21 @@ const TENSION_COUNTDOWN_START := 0.8
 const TENSION_PER_STEP := 0.05
 const TENSION_JITTER := 0.8
 const RELEASE_COOLDOWN := 0.5
+const TENSION_WARNING_START := 0.55
 const STAGES := ["Wind", "Birds", "Tension"]
 const BIRD_PATTERNS := [[-1, -1, -1], [1, 1, 1], [-1, 1, -1], [1, -1, 1]]
+## Practice level: one lesson at a time on the first rope. A fall keeps the player's
+## place on the rope, and nothing here counts toward the run.
+const PRACTICE_LESSONS := ["step", "balance", "gust", "birds", "tension"]
+const PRACTICE_STEP_GOAL := 3
+const PRACTICE_BALANCE_GOAL := 5.0
+const PRACTICE_PASS_GOAL := 2
+const PRACTICE_RELEASE_GOAL := 2
+const PRACTICE_MAX_STEP := 5
+const PRACTICE_LESSON_PAUSE := 2.0
+const PRACTICE_FIRST_EVENT_DELAY := 1.6
+const PRACTICE_EVENT_REST := 1.8
+const PRACTICE_TENSION_RATE := 0.18
 
 var tower := 1
 var checkpoint_tower := 1
@@ -75,14 +88,24 @@ var bird_gust_timer := 0.0
 var interruption_safe_timer := 0.0
 var tension := 0.0
 var push := 0.0
+var practice := false
+var lesson := 0
+var lesson_progress := 0.0
+var lesson_pause := 0.0
+var lesson_events := 0
+var practice_complete := false
+var _lesson_credit := 0
+var _lesson_finishing := false
+var _practice_bird_dir := 0
 var _rng := RandomNumberGenerator.new()
 
 
-func _init(seed_value: int = 0) -> void:
+func _init(seed_value: int = 0, practice_mode: bool = false) -> void:
 	if seed_value == 0:
 		_rng.randomize()
 	else:
 		_rng.seed = seed_value
+	practice = practice_mode
 	_reset_stage()
 
 
@@ -115,24 +138,57 @@ func stage_kind() -> String:
 	return STAGES[tower - 1]
 
 
+func wind_enabled() -> bool:
+	if practice:
+		return lesson_kind() == "gust" and lesson_pause <= 0.0
+	return WIND_ENABLED
+
+
 func birds_enabled() -> bool:
+	if practice:
+		return lesson_kind() == "birds" and lesson_pause <= 0.0
 	return tower >= 2
 
 
 func tension_enabled() -> bool:
+	if practice:
+		return lesson_kind() == "tension" and lesson_pause <= 0.0
 	return tower >= 3
+
+
+func lesson_kind() -> String:
+	return PRACTICE_LESSONS[lesson] if practice else ""
+
+
+func lesson_goal() -> float:
+	match lesson_kind():
+		"step": return float(PRACTICE_STEP_GOAL)
+		"balance": return PRACTICE_BALANCE_GOAL
+		"tension": return float(PRACTICE_RELEASE_GOAL)
+		"gust", "birds": return float(PRACTICE_PASS_GOAL)
+	return 0.0
+
+
+## The stepping lesson and the pause between lessons hold the pole steady, so the
+## player can read the prompt and learn one thing at a time.
+func balance_assisted() -> bool:
+	return practice and (lesson_kind() == "step" or lesson_pause > 0.0)
 
 
 static func bird_check(response_direction: int, direction: int) -> bool:
 	return response_direction == direction
 
 
-func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictionary]:
+## `lean` is the held lean (-1..1) that drives balance. `lean_press` is -1 or 1 only
+## on the frame a lean starts, and it is the answer to a gust or a bird event.
+func update(delta: float, lean: float, lean_press: int = 0) -> Array[Dictionary]:
 	var events: Array[Dictionary] = []
 	if state != "walking":
 		return events
 	var dt := minf(delta, 0.1)
 	time += dt
+	if practice:
+		_update_lesson(dt, events)
 	if not on_rope:
 		tilt = 0.0
 		tilt_vel = 0.0
@@ -141,10 +197,24 @@ func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictiona
 		push = 0.0
 		return events
 	stage_time += dt
+	if balance_assisted():
+		tilt = move_toward(tilt, 0.0, dt * 1.5)
+		tilt_vel = 0.0
+		lean_smooth = 0.0
+		last_lean_input = clampf(lean, -1.0, 1.0)
+		push = 0.0
+		return events
+	_simulate(dt, lean, lean_press, events)
+	if practice:
+		_score_lesson(events)
+	return events
+
+
+func _simulate(dt: float, lean: float, lean_press: int, events: Array[Dictionary]) -> void:
 	interruption_safe_timer = maxf(0.0, interruption_safe_timer - dt)
 	var stage_push := sin(time * 1.7) * WOBBLE + sin(time * 3.1 + 1.0) * WOBBLE * 0.45
-	if WIND_ENABLED:
-		stage_push += _update_wind(dt, gust_response, events)
+	if wind_enabled():
+		stage_push += _update_wind(dt, lean_press, events)
 	if birds_enabled():
 		if bird_gust_timer > 0.0:
 			bird_gust_timer = maxf(0.0, bird_gust_timer - dt)
@@ -153,11 +223,19 @@ func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictiona
 				interruption_safe_timer = INTERRUPTION_SAFE_PERIOD
 		var bird_had_time := bird_timer > 0.0
 		bird_timer -= dt
-		if bird_phase == "rest" and bird_timer <= 0.0 and wind_phase == "rest" and interruption_safe_timer <= 0.0:
+		if bird_phase == "rest" and bird_timer <= 0.0 and wind_phase == "rest" and interruption_safe_timer <= 0.0 and not _lesson_finishing:
 			bird_phase = "approach"
 			bird_timer = BIRD_APPROACH
 			bird_entry_side = _random_sign()
-			bird_dirs = BIRD_PATTERNS[_rng.randi_range(0, BIRD_PATTERNS.size() - 1)].duplicate()
+			if practice:
+				# Practice alternates the centre bird's direction, and shows a matching
+				# flock first and a mixed flock second, so both cases come up.
+				var centre := _random_sign() if _practice_bird_dir == 0 else -_practice_bird_dir
+				_practice_bird_dir = centre
+				bird_dirs = [centre, centre, centre] if lesson_events % 2 == 0 else [-centre, centre, -centre]
+				lesson_events += 1
+			else:
+				bird_dirs = BIRD_PATTERNS[_rng.randi_range(0, BIRD_PATTERNS.size() - 1)].duplicate()
 			bird_dir = bird_dirs[1]
 			bird_response = 0
 			events.append({"type": "birds", "entry_side": bird_entry_side})
@@ -166,8 +244,11 @@ func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictiona
 			bird_timer = BIRD_WARN
 			events.append({"type": "birds_arrived", "dir": bird_dir})
 		elif bird_phase == "warn":
-			if bird_had_time and bird_response == 0 and absf(lean) > 0.5:
-				bird_response = 1 if lean > 0.0 else -1
+			# Only a lean that starts after the birds arrive is an answer. A lean the
+			# player was already holding for balance used to end the countdown on the
+			# first frame, which blew the gust before the birds could be read.
+			if bird_had_time and bird_response == 0 and lean_press != 0:
+				bird_response = signi(lean_press)
 			if bird_response != 0 or bird_timer <= 0.0:
 				bird_phase = "rest"
 				bird_timer = BIRD_REST
@@ -180,14 +261,14 @@ func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictiona
 				events.append({"type": "bird_gust", "dir": -bird_dir})
 				if not survived:
 					_fall("birds", events, -bird_dir)
-					return events
+					return
 	if tension_enabled():
-		tension += dt * TENSION_RATE
+		tension += dt * (PRACTICE_TENSION_RATE if practice else TENSION_RATE)
 		stage_push += sin(time * 11.0) * tension * TENSION_JITTER
 		if tension >= 1.0:
 			tension = 1.0
 			_fall("snap", events)
-			return events
+			return
 	push = stage_push
 	var lean_input := clampf(lean, -1.0, 1.0)
 	var kick := LEAN_START_KICK if absf(lean_input) > absf(last_lean_input) else LEAN_KICK
@@ -200,7 +281,69 @@ func update(delta: float, lean: float, gust_response: int = 0) -> Array[Dictiona
 	if absf(tilt) >= 1.0:
 		tilt = clampf(tilt, -1.0, 1.0)
 		_fall("balance", events)
-	return events
+
+
+## Moves the practice forward: counts the stepping and balance lessons, and runs the
+## calm pause between lessons before the next one starts.
+func _update_lesson(dt: float, events: Array[Dictionary]) -> void:
+	if practice_complete:
+		return
+	if lesson_pause > 0.0:
+		lesson_pause = maxf(0.0, lesson_pause - dt)
+		if lesson_pause > 0.0:
+			return
+		if lesson >= PRACTICE_LESSONS.size() - 1:
+			practice_complete = true
+			events.append({"type": "practice_done"})
+			return
+		lesson += 1
+		lesson_progress = 0.0
+		lesson_events = 0
+		_practice_bird_dir = 0
+		_reset_interruptions()
+		events.append({"type": "lesson_started", "lesson": lesson_kind()})
+		return
+	if _lesson_finishing:
+		if wind_phase == "rest" and bird_phase == "rest" and bird_gust_timer <= 0.0:
+			_complete_lesson(events)
+		return
+	match lesson_kind():
+		"step":
+			lesson_progress = float(mini(step, PRACTICE_STEP_GOAL))
+			if step >= PRACTICE_STEP_GOAL:
+				_complete_lesson(events)
+		"balance":
+			if on_rope:
+				lesson_progress = minf(PRACTICE_BALANCE_GOAL, lesson_progress + dt)
+				if lesson_progress >= PRACTICE_BALANCE_GOAL:
+					_complete_lesson(events)
+
+
+## Counts passed gusts, passed birds and timely releases toward the lesson goal. The
+## lesson ends once its last gust has finished blowing, so the final pass plays out
+## like every other one.
+func _score_lesson(events: Array[Dictionary]) -> void:
+	if lesson_pause > 0.0 or practice_complete or _lesson_finishing:
+		return
+	var kind := lesson_kind()
+	for event in events:
+		if (kind == "gust" and event["type"] == "gust_pass") or (kind == "birds" and event["type"] == "birds_pass"):
+			_lesson_credit += 1
+	if _lesson_credit <= 0:
+		return
+	lesson_progress = minf(lesson_goal(), lesson_progress + float(_lesson_credit))
+	_lesson_credit = 0
+	if lesson_progress >= lesson_goal():
+		_lesson_finishing = true
+
+
+func _complete_lesson(events: Array[Dictionary]) -> void:
+	lesson_progress = lesson_goal()
+	lesson_pause = PRACTICE_LESSON_PAUSE
+	_lesson_finishing = false
+	_lesson_credit = 0
+	_reset_interruptions()
+	events.append({"type": "lesson_done", "lesson": lesson_kind()})
 
 
 func _update_wind(dt: float, response: int, events: Array[Dictionary]) -> float:
@@ -210,8 +353,14 @@ func _update_wind(dt: float, response: int, events: Array[Dictionary]) -> float:
 		wind_timer -= dt
 		if interruption_safe_timer > 0.0 or (birds_enabled() and (bird_phase != "rest" or bird_gust_timer > 0.0)):
 			return 0.0
-		if wind_timer <= 0.0:
-			wind_dir = _random_sign()
+		if wind_timer <= 0.0 and not _lesson_finishing:
+			if practice and lesson_events > 0:
+				# Practice alternates the flag's side so both sides come up.
+				wind_dir = -wind_dir
+			else:
+				wind_dir = _random_sign()
+			if practice:
+				lesson_events += 1
 			wind_flag_side = -wind_dir
 			wind_phase = "cue"
 			wind_timer = WIND_CUE_DURATION
@@ -247,7 +396,7 @@ func _update_wind(dt: float, response: int, events: Array[Dictionary]) -> float:
 		gust_push = wind_dir * WIND_PUSH * wind_ramp
 		if wind_timer <= 0.0:
 			wind_phase = "rest"
-			wind_timer = _rng.randf_range(3.2, 4.6)
+			wind_timer = PRACTICE_EVENT_REST if practice else _rng.randf_range(3.2, 4.6)
 			wind_ramp = 0.0
 			interruption_safe_timer = INTERRUPTION_SAFE_PERIOD
 	return gust_push
@@ -259,6 +408,8 @@ func try_step() -> String:
 	if time - last_step_at < STEP_COOLDOWN:
 		return "cooldown"
 	if step > 0 and not on_rope:
+		return "blocked"
+	if practice and step >= PRACTICE_MAX_STEP:
 		return "blocked"
 	last_step_at = time
 	var result := "ok"
@@ -286,12 +437,25 @@ func release() -> String:
 	if time - last_release_at < RELEASE_COOLDOWN:
 		return "cooldown"
 	last_release_at = time
+	if practice and lesson_kind() == "tension" and tension >= TENSION_WARNING_START:
+		_lesson_credit += 1
 	tension = 0.0
 	tilt_vel += _rng.randf_range(-0.25, 0.25)
 	return "released"
 
 
 func respawn() -> int:
+	if practice:
+		# Low stakes: back on the rope at the same step, with the lesson progress kept.
+		tilt = 0.0
+		tilt_vel = 0.0
+		lean_smooth = 0.0
+		last_lean_input = 0.0
+		push = 0.0
+		_reset_interruptions()
+		state = "walking"
+		fall_reason = ""
+		return tower
 	tower = checkpoint_tower
 	_reset_stage()
 	state = "walking"
@@ -314,6 +478,8 @@ func _fall(reason: String, events: Array[Dictionary], direction: int = 0) -> voi
 	falls += 1
 	fall_reason = reason
 	fall_dir = direction if direction != 0 else (1 if tilt >= 0.0 else -1)
+	if practice and lesson_kind() == "balance" and lesson_pause <= 0.0:
+		lesson_progress = 0.0
 	events.append({"type": "fall", "reason": reason})
 
 
@@ -332,13 +498,18 @@ func _reset_stage() -> void:
 	last_step_at = -10.0
 	last_release_at = -10.0
 	wind_dir = _random_sign()
+	_reset_interruptions()
+	push = 0.0
+
+
+func _reset_interruptions() -> void:
 	wind_flag_side = -wind_dir
 	wind_phase = "rest"
-	wind_timer = 2.5
+	wind_timer = PRACTICE_FIRST_EVENT_DELAY if practice else 2.5
 	wind_ramp = 0.0
 	wind_response = 0
 	bird_phase = "rest"
-	bird_timer = 1.8
+	bird_timer = PRACTICE_FIRST_EVENT_DELAY if practice else 1.8
 	bird_dir = 1
 	bird_dirs = [1, 1, 1]
 	bird_entry_side = 1
@@ -346,4 +517,3 @@ func _reset_stage() -> void:
 	bird_gust_timer = 0.0
 	interruption_safe_timer = 0.0
 	tension = 0.0
-	push = 0.0

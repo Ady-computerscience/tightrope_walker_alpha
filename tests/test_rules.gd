@@ -18,6 +18,10 @@ func _initialize() -> void:
 	_test_determinism()
 	_test_full_run(11)
 	_test_full_run(29)
+	_test_bird_answer_needs_fresh_lean()
+	_test_practice_lessons()
+	_test_practice_full_run(3)
+	_test_practice_full_run(21)
 	if failures.is_empty():
 		print("PASS: all tightrope rule tests")
 		quit(0)
@@ -236,7 +240,7 @@ func _test_birds() -> void:
 	_check(run.bird_phase == "warn" and is_equal_approx(run.bird_timer, 1.0) and events.size() == 1 and events[0]["type"] == "birds_arrived", "one-second reaction countdown starts when birds arrive")
 	run.bird_timer = 0.5
 	run.tilt_vel = 0.0
-	events = run.update(1.0 / 60.0, -float(run.bird_dir))
+	events = run.update(1.0 / 60.0, -float(run.bird_dir), -run.bird_dir)
 	_check(run.bird_response == -run.bird_dir and run.bird_phase == "rest" and is_equal_approx(run.bird_timer, Rules.BIRD_REST), "wrong response ends and resets countdown immediately")
 	_check(run.state == "falling" and run.fall_dir == -run.bird_dir and events.back().get("reason") == "birds", "wrong lean falls in gust direction")
 	_check(events.any(func(event: Dictionary) -> bool: return event["type"] == "bird_gust" and event["dir"] == -run.bird_dir), "gust triggers immediately on wrong response")
@@ -251,7 +255,7 @@ func _test_birds() -> void:
 		correct.update(0.1, 0.0)
 	_check(correct.bird_phase == "warn" and is_equal_approx(correct.bird_timer, 0.5) and is_zero_approx(correct.bird_gust_timer), "no gust before a half-second response")
 	correct.tilt_vel = 0.4
-	events = correct.update(1.0 / 60.0, 1.0)
+	events = correct.update(1.0 / 60.0, 1.0, 1)
 	_check(correct.bird_response == 1 and correct.state == "walking" and correct.bird_phase == "rest" and is_equal_approx(correct.bird_timer, Rules.BIRD_REST) and correct.bird_gust_timer > 0.0 and correct.tilt_vel < 0.0, "half-second response resets countdown and survives immediate gust")
 	_check(events.any(func(event: Dictionary) -> bool: return event["type"] == "birds_pass") and events.any(func(event: Dictionary) -> bool: return event["type"] == "bird_gust" and event["dir"] == -1), "success emits pass and gust events")
 	var last_frame := Rules.new(7)
@@ -260,7 +264,7 @@ func _test_birds() -> void:
 	last_frame.bird_phase = "warn"
 	last_frame.bird_timer = 0.01
 	last_frame.bird_dir = -1
-	last_frame.update(1.0 / 60.0, -1.0)
+	last_frame.update(1.0 / 60.0, -1.0, -1)
 	_check(last_frame.state == "walking" and last_frame.bird_response == -1 and last_frame.bird_gust_timer > 0.0, "lean registered in the final countdown frame triggers the gust")
 	correct.update(1.0 / 60.0, 1.0)
 	_check(correct.push < 0.0 and correct.bird_gust_timer < Rules.BIRD_GUST_DURATION, "bird gust continues briefly after countdown")
@@ -330,7 +334,7 @@ func _test_interruption_safe_period() -> void:
 		tower_two.tilt = 0.0
 		tower_two.tilt_vel = 0.0
 		var lean := float(tower_two.bird_dir) if tower_two.bird_phase == "warn" else 0.0
-		var response := -tower_two.wind_flag_side if tower_two.wind_phase == "react" else 0
+		var response := -tower_two.wind_flag_side if tower_two.wind_phase == "react" else (tower_two.bird_dir if tower_two.bird_phase == "warn" else 0)
 		var events := tower_two.update(1.0 / 60.0, lean, response)
 		for event in events:
 			if event["type"] == "birds":
@@ -372,7 +376,7 @@ func _test_final_stage_combo() -> void:
 		run.tilt = 0.0
 		run.tilt_vel = 0.0
 		var lean := float(run.bird_dir) if run.bird_phase == "warn" else 0.0
-		var response := -run.wind_flag_side if run.wind_phase == "react" else 0
+		var response := -run.wind_flag_side if run.wind_phase == "react" else (run.bird_dir if run.bird_phase == "warn" else 0)
 		for event in run.update(1.0 / 60.0, lean, response):
 			if event["type"] == "birds_pass":
 				saw_birds = true
@@ -419,8 +423,10 @@ func _test_full_run(seed_value: int) -> void:
 		if run.birds_enabled() and run.bird_phase == "warn":
 			target = 0.3 * run.bird_dir
 		var lean: float = clampf(-((run.tilt - target) * 2.5 + run.tilt_vel * 1.4) - (run.push + run.tilt * Rules.INSTABILITY) / Rules.LEAN_POWER, -1.0, 1.0)
-		var gust_response := -run.wind_flag_side if run.wind_phase == "react" else 0
-		var events := run.update(1.0 / 60.0, lean, gust_response)
+		var lean_press := -run.wind_flag_side if run.wind_phase == "react" else 0
+		if run.birds_enabled() and run.bird_phase == "warn":
+			lean_press = run.bird_dir
+		var events := run.update(1.0 / 60.0, lean, lean_press)
 		for event in events:
 			if run.tower == Rules.TOWER_COUNT:
 				final_stage_birds = final_stage_birds or event["type"] == "birds"
@@ -451,3 +457,242 @@ func _test_full_run(seed_value: int) -> void:
 				_check(final_stage_birds and final_stage_wind and final_stage_tension, "seed %d encountered all three minigames in the final stage" % seed_value)
 				return
 	_check(false, "seed %d could not complete course" % seed_value)
+
+
+## Playtest issue 10: a lean the player was already holding for balance counted as the
+## answer on the first frame after the birds arrived, so the gust blew "early".
+func _test_bird_answer_needs_fresh_lean() -> void:
+	var held := Rules.new(31)
+	held.tower = 2
+	_enter_rope(held)
+	held.bird_phase = "approach"
+	held.bird_timer = 0.01
+	held.bird_dir = 1
+	held.bird_dirs = [1, 1, 1]
+	var events := held.update(1.0 / 60.0, -1.0)
+	_check(held.bird_phase == "warn" and events.size() == 1 and events[0]["type"] == "birds_arrived", "birds arrive while a lean is held")
+	var early_gust := false
+	for frame in 30:
+		held.tilt = 0.0
+		held.tilt_vel = 0.0
+		for event in held.update(1.0 / 60.0, -1.0):
+			early_gust = early_gust or event["type"] == "bird_gust" or event["type"] == "fall"
+	_check(not early_gust and held.bird_phase == "warn" and held.bird_response == 0 and held.state == "walking", "a lean held from before the birds arrived does not end the countdown early")
+	_check(held.bird_timer < Rules.BIRD_WARN * 0.55 and held.bird_timer > 0.0, "the countdown keeps running while the old lean is held")
+	events = held.update(1.0 / 60.0, 1.0, 1)
+	_check(held.bird_response == 1 and held.state == "walking" and events.any(func(event: Dictionary) -> bool: return event["type"] == "birds_pass"), "a fresh lean toward the centre bird passes after a held lean was ignored")
+
+	var never := Rules.new(32)
+	never.tower = 2
+	_enter_rope(never)
+	never.bird_phase = "warn"
+	never.bird_timer = Rules.BIRD_WARN
+	never.bird_dir = 1
+	var gust_time := -1.0
+	for frame in 80:
+		never.tilt = 0.0
+		never.tilt_vel = 0.0
+		for event in never.update(1.0 / 60.0, 1.0):
+			if event["type"] == "bird_gust" and gust_time < 0.0:
+				gust_time = float(frame + 1) / 60.0
+		if never.state != "walking":
+			break
+	_check(gust_time >= Rules.BIRD_WARN - 0.02 and never.state == "falling" and never.fall_reason == "birds", "with no fresh lean the gust waits for the full countdown, then counts as a miss")
+
+	var first_frame := Rules.new(33)
+	first_frame.tower = 2
+	_enter_rope(first_frame)
+	first_frame.bird_phase = "approach"
+	first_frame.bird_timer = 0.01
+	first_frame.bird_dir = -1
+	first_frame.bird_dirs = [-1, -1, -1]
+	first_frame.update(1.0 / 60.0, 1.0, 1)
+	_check(first_frame.bird_phase == "warn" and first_frame.bird_response == 0, "a lean pressed on the arrival frame is not an answer yet")
+
+
+func _balance_lean(run: TightropeRules, target: float = 0.0) -> float:
+	return clampf(-((run.tilt - target) * 2.5 + run.tilt_vel * 1.4) - (run.push + run.tilt * Rules.INSTABILITY) / Rules.LEAN_POWER, -1.0, 1.0)
+
+
+func _practice_step(run: TightropeRules) -> String:
+	run.time += Rules.STEP_COOLDOWN + 0.05
+	var result := run.try_step()
+	if run.step == 1 and not run.on_rope:
+		run.reach_rope()
+	return result
+
+
+func _has_event(events: Array[Dictionary], type: String) -> bool:
+	return events.any(func(event: Dictionary) -> bool: return event["type"] == type)
+
+
+func _test_practice_lessons() -> void:
+	_check(not Rules.new(1).practice and Rules.new(1).lesson_kind() == "", "a normal run is not a practice run")
+	_check(Rules.PRACTICE_LESSONS == ["step", "balance", "gust", "birds", "tension"], "practice teaches stepping, balance and the three interruptions one at a time")
+	var run := Rules.new(40, true)
+	_check(run.practice and run.lesson_kind() == "step" and is_equal_approx(run.lesson_goal(), 3.0), "practice starts with the stepping lesson")
+	_check(not run.wind_enabled() and not run.birds_enabled() and not run.tension_enabled() and run.balance_assisted(), "the stepping lesson has no interruptions and holds the pole steady")
+	_check(run.release() == "none", "wire tension cannot be released before its lesson")
+	_check(_practice_step(run) == "ok" and run.on_rope, "practice first step reaches the rope")
+	run.tilt = 0.6
+	run.tilt_vel = 1.5
+	var events := run.update(1.0 / 60.0, 1.0)
+	_check(run.state == "walking" and run.tilt < 0.6 and is_zero_approx(run.tilt_vel) and events.is_empty(), "the stepping lesson cannot be lost to balance")
+	_check(is_equal_approx(run.lesson_progress, 1.0), "the stepping lesson counts steps")
+	_practice_step(run)
+	_practice_step(run)
+	events = run.update(1.0 / 60.0, 0.0)
+	_check(_has_event(events, "lesson_done") and events[0]["lesson"] == "step" and run.lesson_pause > 0.0 and is_equal_approx(run.lesson_progress, 3.0), "three steps finish the stepping lesson")
+	_check(run.balance_assisted() and not run.wind_enabled(), "the pause between lessons is calm")
+	var started := false
+	for frame in int(Rules.PRACTICE_LESSON_PAUSE * 60.0) + 2:
+		events = run.update(1.0 / 60.0, 0.0)
+		if _has_event(events, "lesson_started"):
+			started = true
+			_check(events[0]["lesson"] == "balance" and is_zero_approx(run.lesson_progress), "balance follows stepping and starts its count at zero")
+	_check(started and run.lesson_kind() == "balance" and run.lesson_progress < 0.1 and not run.balance_assisted(), "the balance lesson starts after the pause")
+	_practice_step(run)
+	_practice_step(run)
+	_check(run.step == Rules.PRACTICE_MAX_STEP and _practice_step(run) == "blocked" and run.step == Rules.PRACTICE_MAX_STEP, "practice keeps the player near the first tower")
+
+	# A fall in practice keeps the player's place and only restarts the balance count.
+	for frame in 60:
+		run.update(1.0 / 60.0, _balance_lean(run))
+	_check(run.lesson_progress > 0.9 and run.state == "walking", "balancing adds to the balance lesson")
+	run.tilt = 0.99
+	run.tilt_vel = 2.0
+	events = run.update(1.0 / 60.0, 0.0)
+	_check(run.state == "falling" and _has_event(events, "fall") and is_zero_approx(run.lesson_progress), "a fall restarts the balance count")
+	var step_before := run.step
+	_check(run.respawn() == 1 and run.state == "walking" and run.step == step_before and run.on_rope and run.lesson_kind() == "balance" and is_zero_approx(run.tilt), "a practice fall puts the player back where they were")
+	var done := false
+	for frame in int(Rules.PRACTICE_BALANCE_GOAL * 60.0) + 4:
+		events = run.update(1.0 / 60.0, _balance_lean(run))
+		done = done or _has_event(events, "lesson_done")
+	_check(done and run.lesson_pause > 0.0, "five seconds of balance finish the balance lesson")
+	for frame in int(Rules.PRACTICE_LESSON_PAUSE * 60.0) + 2:
+		run.update(1.0 / 60.0, 0.0)
+	_check(run.lesson_kind() == "gust" and run.wind_enabled() and not run.birds_enabled() and not run.tension_enabled(), "the gust lesson runs the flag alone")
+
+	# Gust lesson: the flag alternates sides, a miss costs no progress, two passes finish it.
+	var sides: Array[int] = []
+	var passes := 0
+	var failed_once := false
+	var finished := false
+	var blow_seen_after_last_pass := false
+	for frame in 60 * 40:
+		var press := 0
+		if run.wind_phase == "react":
+			# Miss the first gust on purpose, then answer correctly.
+			press = run.wind_flag_side if not failed_once else -run.wind_flag_side
+		events = run.update(1.0 / 60.0, _balance_lean(run), press)
+		for event in events:
+			match event["type"]:
+				"gust_cue": sides.append(int(event["side"]))
+				"gust_fail": failed_once = true
+				"gust_pass": passes += 1
+				"lesson_done": finished = true
+		if passes == Rules.PRACTICE_PASS_GOAL and not finished and run.wind_phase == "blow":
+			blow_seen_after_last_pass = true
+		if run.state == "falling":
+			_check(is_equal_approx(run.lesson_progress, float(passes)), "a practice miss keeps the passes already earned")
+			run.respawn()
+		if finished:
+			break
+	_check(failed_once and passes == Rules.PRACTICE_PASS_GOAL and finished, "two passed gusts finish the gust lesson even after a miss")
+	_check(blow_seen_after_last_pass, "the last practice gust still blows before the lesson ends")
+	var alternates := sides.size() >= 3
+	for index in range(1, sides.size()):
+		alternates = alternates and sides[index] == -sides[index - 1]
+	_check(alternates, "practice flags alternate sides: %s" % [sides])
+	for frame in int(Rules.PRACTICE_LESSON_PAUSE * 60.0) + 2:
+		run.update(1.0 / 60.0, 0.0)
+	_check(run.lesson_kind() == "birds" and run.birds_enabled() and not run.wind_enabled() and not run.tension_enabled(), "the bird lesson runs the birds alone")
+
+	# Bird lesson: a matching flock first, a mixed flock second, centre direction alternates.
+	var flocks: Array = []
+	finished = false
+	for frame in 60 * 40:
+		var press := run.bird_dir if run.bird_phase == "warn" else 0
+		events = run.update(1.0 / 60.0, _balance_lean(run, 0.3 * run.bird_dir if run.bird_phase == "warn" else 0.0), press)
+		for event in events:
+			if event["type"] == "birds":
+				flocks.append(run.bird_dirs.duplicate())
+			elif event["type"] == "lesson_done":
+				finished = true
+		if run.state == "falling":
+			run.respawn()
+		if finished:
+			break
+	_check(finished and flocks.size() >= 2, "two passed flocks finish the bird lesson")
+	if flocks.size() >= 2:
+		_check(flocks[0][0] == flocks[0][1] and flocks[0][1] == flocks[0][2], "the first practice flock all points one way: %s" % [flocks[0]])
+		_check(flocks[1][0] == -flocks[1][1] and flocks[1][2] == -flocks[1][1], "the second practice flock has outer birds pointing the other way: %s" % [flocks[1]])
+		_check(flocks[1][1] == -flocks[0][1], "the centre bird changes direction between practice flocks")
+	for frame in int(Rules.PRACTICE_LESSON_PAUSE * 60.0) + 2:
+		run.update(1.0 / 60.0, 0.0)
+	_check(run.lesson_kind() == "tension" and run.tension_enabled() and not run.wind_enabled() and not run.birds_enabled(), "the tension lesson runs the gauge alone")
+
+	# Tension lesson: an early release works but does not count; two timely ones finish it.
+	run.tension = 0.3
+	_check(run.release() == "released" and is_zero_approx(run.tension), "an early practice release still empties the gauge")
+	run.update(1.0 / 60.0, _balance_lean(run))
+	_check(is_zero_approx(run.lesson_progress), "a release before the warning range does not count toward the lesson")
+	run.time += Rules.RELEASE_COOLDOWN
+	run.tension = Rules.TENSION_WARNING_START + 0.02
+	_check(run.release() == "released", "a release in the warning range works")
+	run.update(1.0 / 60.0, _balance_lean(run))
+	_check(is_equal_approx(run.lesson_progress, 1.0), "a release in the warning range counts toward the lesson")
+	run.tension = 0.995
+	events = run.update(0.1, 0.0)
+	_check(run.state == "falling" and run.fall_reason == "snap", "the practice wire still snaps at full tension")
+	step_before = run.step
+	run.respawn()
+	_check(run.state == "walking" and run.step == step_before and run.on_rope and is_zero_approx(run.tension) and is_equal_approx(run.lesson_progress, 1.0), "a snapped practice wire costs no place and no progress")
+	run.time += Rules.RELEASE_COOLDOWN
+	run.tension = Rules.TENSION_COUNTDOWN_START + 0.05
+	_check(run.release() == "released", "a release in the red range works")
+	done = false
+	for frame in 10:
+		events = run.update(1.0 / 60.0, _balance_lean(run))
+		done = done or _has_event(events, "lesson_done")
+	_check(done, "two timely releases finish the tension lesson")
+	var practice_done := false
+	for frame in int(Rules.PRACTICE_LESSON_PAUSE * 60.0) + 2:
+		events = run.update(1.0 / 60.0, 0.0)
+		practice_done = practice_done or _has_event(events, "practice_done")
+	_check(practice_done and run.practice_complete, "practice ends after the last lesson")
+	_check(run.tower == 1 and run.checkpoint_tower == 1 and run.step <= Rules.PRACTICE_MAX_STEP and run.state == "walking", "practice never leaves the first rope")
+	events = run.update(1.0, 0.0)
+	_check(events.is_empty(), "a finished practice stays quiet")
+
+
+## A simple player finishes the whole practice from a cold start.
+func _test_practice_full_run(seed_value: int) -> void:
+	var run := Rules.new(seed_value, true)
+	var since_step := 1.0
+	var order: Array[String] = []
+	for tick in 60 * 240:
+		var press := 0
+		if run.wind_phase == "react":
+			press = -run.wind_flag_side
+		elif run.bird_phase == "warn":
+			press = run.bird_dir
+		var events := run.update(1.0 / 60.0, _balance_lean(run, 0.3 * run.bird_dir if run.bird_phase == "warn" else 0.0), press)
+		for event in events:
+			if event["type"] == "lesson_done":
+				order.append(String(event["lesson"]))
+			elif event["type"] == "practice_done":
+				_check(order == ["step", "balance", "gust", "birds", "tension"], "seed %d finished the lessons in order: %s" % [seed_value, order])
+				return
+		if run.state == "falling":
+			run.respawn()
+		if run.tension_enabled() and run.tension >= Rules.TENSION_WARNING_START + 0.05:
+			run.release()
+		since_step += 1.0 / 60.0
+		if run.lesson_kind() == "step" and since_step > 0.5:
+			if run.try_step() != "cooldown":
+				since_step = 0.0
+			if run.step == 1 and not run.on_rope:
+				run.reach_rope()
+	_check(false, "seed %d could not finish the practice: %s" % [seed_value, order])

@@ -184,6 +184,19 @@ def chime(notes, lengths, peak=0.45):
     return normalise(out, peak)
 
 
+def warning():
+    """Two short rising beeps: something is about to need an answer."""
+    out = []
+    for freq, length, gap in ((784.0, 0.07, 0.035), (1046.5, 0.09, 0.0)):
+        total = seconds(length)
+        for i in range(total):
+            t = i / RATE
+            tone = math.sin(2.0 * math.pi * freq * t) + 0.25 * math.sin(2.0 * math.pi * freq * 2.0 * t)
+            out.append(tone * envelope(i, total, seconds(0.006), seconds(0.03)))
+        out.extend([0.0] * seconds(gap))
+    return normalise(out, 0.42)
+
+
 def miss():
     total = seconds(0.32)
     out = []
@@ -207,6 +220,7 @@ def main():
     write("release.wav", release())
     write("pass.wav", chime([660.0, 990.0], [0.12, 0.22]))
     write("miss.wav", miss())
+    write("warning.wav", warning())
     write("win.wav", chime([523.25, 659.25, 783.99, 1046.5], [0.14, 0.14, 0.14, 0.4], 0.5))
 
 

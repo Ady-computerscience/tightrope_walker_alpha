@@ -36,7 +36,33 @@ const WIND_INTRO_DB := -22.0
 const WIND_REST_DB := -15.0
 const WIND_GUST_DB := -3.0
 const TENSION_TICK_INTERVAL := 0.5
-const SFX_NAMES := ["step_a", "step_b", "fall", "gust_cue", "bird_flap", "tension_tick", "release", "pass", "miss", "win"]
+const SFX_NAMES := ["step_a", "step_b", "fall", "gust_cue", "bird_flap", "tension_tick", "release", "pass", "miss", "win", "warning"]
+## Lean arrows per crossing: full strength on the first crossing (and in practice),
+## fainter and later on the second, gone on the third so the attention task stands alone.
+const LEAN_ARROW_STRENGTH := [1.0, 0.5, 0.0]
+const LEAN_ARROW_DELAY := [0.0, 0.35, 0.0]
+const BIRD_WARNING_LEAD := 0.45
+const STORY_INPUT_DELAY := 0.4
+const PRACTICE_FALL_TIME := 0.9
+const PRACTICE_EXIT_DELAY := 1.8
+const GUST_FLAG_DEPTH := 9.0
+const GUST_FLAG_OFFSET := 5.6
+const GUST_FLAG_MIN_OFFSET := 1.6
+const GUST_FLAG_CLOTH_WIDTH := 1.7
+const GUST_FLAG_HEIGHT := -0.8
+const FLAG_NIGHT_GLOW := 0.9
+const FLAG_POLE_NIGHT_GLOW := 0.5
+const FLAG_OUTLINE_COLOR := Color("fff4e4")
+const FLAG_OUTLINE_GROW := 0.0009
+const BEST_MARKER_COLOR := Color("7ee8ac")
+const LESSON_TITLES := {"step": "STEPPING", "balance": "BALANCE", "gust": "GUST WARNING", "birds": "FLANKER BIRDS", "tension": "WIRE TENSION"}
+const LESSON_PROMPTS := {
+	"step": "Press W, then O, to walk onto the rope. Take 3 steps, at your own pace.",
+	"balance": "The pole tips on its own. Tap Q (left) or P (right) to keep it level for 5 seconds.",
+	"gust": "A flag warns of a gust. When the bar appears, lean AWAY from the flag with Q or P, within 1 second.",
+	"birds": "Three birds fly in. Lean the way the CENTRE bird points (Q left, P right), within 1 second.",
+	"tension": "The wire tightens over time. Press SPACE when the warning shows, before the bar runs out.",
+}
 const BIRD_NIGHT_EMISSION := Color("c7d4ff")
 const BIRD_NIGHT_GLOW := 0.6
 const BIRD_MARKER_HEIGHT := 0.7
@@ -158,11 +184,24 @@ var _wind_player: AudioStreamPlayer
 var _side_cue_player: AudioStreamPlayer3D
 var _wind_level_db := WIND_INTRO_DB
 var _tension_tick_timer := 0.0
+var best_steps: Array[int] = []
+var best_marker: Node3D
+## 0 picks a new random run each time. Tests set a seed to make runs repeatable.
+var rules_seed := 0
+var practice_pending := true
+var story_elapsed := 0.0
+var _practice_exit_timer := -1.0
+var _bird_warning_played := false
+var _tension_warning_played := false
+var _lesson_note := ""
+var _lesson_note_timer := 0.0
 
 
 func _ready() -> void:
 	_rng.randomize()
 	_install_input_actions()
+	best_steps.resize(Rules.TOWER_COUNT)
+	best_steps.fill(0)
 	rules = Rules.new()
 	visual_z = Rules.step_z(1, 0)
 	_build_world()
@@ -179,6 +218,7 @@ func _ready() -> void:
 	hud.replay_requested.connect(_restart)
 	hud.stargaze_requested.connect(_stargaze)
 	hud.pause_requested.connect(_toggle_pause)
+	hud.practice_requested.connect(_practice_from_menu)
 	hud.show_title()
 	_build_audio()
 
@@ -195,11 +235,22 @@ func _process(delta: float) -> void:
 	if mode == "intro":
 		intro_elapsed += dt
 		# The title screen waits for the player. The camera pan finishes on its
-		# own and holds; Space (or a step key after two seconds) starts the run.
+		# own and holds; Space (or a step key after two seconds) moves on to the story.
 		if Input.is_action_just_pressed("skip_intro") or (_step_pressed() and intro_elapsed >= 2.0):
-			_start_intro_skip()
+			_show_story()
 		elif intro_elapsed >= INTRO_DURATION and not hud.is_title_visible():
 			_finish_intro()
+	elif mode == "story":
+		# One story screen, then the practice level. Enter goes straight to the run.
+		# The short hold-off stops a double tap on the title from skipping the story.
+		intro_elapsed += dt
+		story_elapsed += dt
+		var accepts_input := story_elapsed >= STORY_INPUT_DELAY
+		if accepts_input and Input.is_action_just_pressed("skip_practice"):
+			practice_pending = false
+			_start_intro_skip()
+		elif accepts_input and (Input.is_action_just_pressed("skip_intro") or _step_pressed()):
+			_start_intro_skip()
 	elif mode == "intro_skip":
 		intro_skip_elapsed += dt
 	elif mode == "outro":
@@ -208,6 +259,13 @@ func _process(delta: float) -> void:
 			mode = "stargaze"
 			hud.show_caption("The stars kept their promise.")
 	elif mode == "walking":
+		if rules.practice and Input.is_action_just_pressed("skip_practice"):
+			_leave_practice()
+		if _practice_exit_timer >= 0.0:
+			_practice_exit_timer -= dt
+			if _practice_exit_timer < 0.0:
+				_leave_practice()
+		_lesson_note_timer = maxf(0.0, _lesson_note_timer - dt)
 		if Input.is_action_just_pressed("step_left"):
 			_step("left")
 		elif Input.is_action_just_pressed("step_right"):
@@ -217,10 +275,15 @@ func _process(delta: float) -> void:
 		if Input.is_action_just_pressed("release"):
 			_release()
 		if rules.state == "walking":
-			for event in rules.update(dt, _lean_input(), _gust_response_input()):
+			for event in rules.update(dt, _lean_input(), _lean_press_input()):
 				match event["type"]:
-					"birds": _play_side_cue("bird_flap", int(event["entry_side"]))
+					"birds":
+						_bird_warning_played = false
+						_play_side_cue("bird_flap", int(event["entry_side"]))
 					"gust_cue": _play_side_cue("gust_cue", int(event["side"]))
+					"lesson_done": _on_lesson_done(String(event["lesson"]))
+					"lesson_started": _on_lesson_started(String(event["lesson"]))
+					"practice_done": _on_practice_done()
 					"birds_pass":
 						hud.show_toast("PASS", 1.0)
 						_play_sfx("pass")
@@ -233,6 +296,8 @@ func _process(delta: float) -> void:
 						_start_fall()
 						step_duration = 0.0
 						hud.show_toast("FAIL" if event["reason"] == "snap" else "MISS", 1.0)
+						if not rules.practice:
+							_record_fall_progress()
 						_play_sfx("fall")
 						if event["reason"] != "balance":
 							_play_sfx("miss")
@@ -243,12 +308,19 @@ func _process(delta: float) -> void:
 				_start_fall()
 			if fall_ready_to_respawn or (fall_elapsed > 0.0 and Input.is_action_just_pressed("skip_fall")):
 				rules.respawn()
-				visual_z = Rules.step_z(rules.tower, 0)
+				visual_z = Rules.step_z(rules.tower, rules.step)
 				fall_elapsed = 0.0
 				fall_started = false
 				fall_ready_to_respawn = false
 				_play_walker_animation("idle")
-				_show_tower_title()
+				if rules.practice:
+					# Practice is low stakes: the player is back where they were.
+					hud.show_toast("TRY AGAIN", 1.2)
+					_lesson_note = "You are back where you were. Nothing is lost. Try again."
+					_lesson_note_timer = 1.8
+				else:
+					_show_tower_title()
+					hud.hide_fall_card(1.6)
 			else:
 				fall_elapsed += dt
 	_update_step(dt)
@@ -261,6 +333,8 @@ func _process(delta: float) -> void:
 	_update_camera(dt)
 	_update_gust_visual()
 	_update_reaction_timer()
+	_update_guidance()
+	_update_best_marker()
 	snow.position = camera.position + Vector3(0.0, 16.0, -18.0)
 	_update_snowfall(dt)
 	_update_hud()
@@ -316,27 +390,72 @@ func _release() -> void:
 		_play_sfx("release")
 
 
+func _show_story() -> void:
+	hud.hide_title()
+	hud.show_story()
+	story_elapsed = 0.0
+	mode = "story"
+
+
 func _start_intro_skip() -> void:
 	hud.hide_title()
+	hud.hide_story()
 	intro_skip_elapsed = 0.0
 	intro_skip_from_position = camera_position
 	intro_skip_from_look = camera_look
 	mode = "intro_skip"
 
 
+## The first start goes through the practice level; Enter on the story screen, or any
+## restart, goes straight to the run.
 func _finish_intro() -> void:
 	hud.hide_title()
+	hud.hide_story()
 	mode = "walking"
-	_show_tower_title()
+	if practice_pending:
+		_start_practice()
+	else:
+		_begin_run()
 
 
 func _restart() -> void:
+	_begin_run()
+
+
+func _begin_run() -> void:
+	practice_pending = false
+	_reset_walk(Rules.new(rules_seed))
+	_show_tower_title()
+
+
+## Practice level: the same rope and rules, one lesson at a time. A fall keeps the
+## player's place, and none of it counts toward the run.
+func _start_practice() -> void:
+	practice_pending = false
+	_reset_walk(Rules.new(rules_seed, true))
+	hud.show_toast("PRACTICE", 2.5, 34)
+
+
+func _practice_from_menu() -> void:
+	_start_practice()
+	hud.fade_from_dark()
+
+
+func _leave_practice() -> void:
+	if not rules.practice:
+		return
+	_begin_run()
+	hud.fade_from_dark()
+
+
+func _reset_walk(new_rules: TightropeRules) -> void:
 	hud.hide_title()
+	hud.hide_story()
 	paused = false
 	AudioServer.set_bus_mute(0, false)
 	_tension_tick_timer = 0.0
 	mode = "walking"
-	rules = Rules.new()
+	rules = new_rules
 	visual_z = Rules.step_z(1, 0)
 	last_step_foot = ""
 	has_taken_first_step = false
@@ -347,12 +466,22 @@ func _restart() -> void:
 	fall_ready_to_respawn = false
 	camera_wind_sway = 0.0
 	camera_bird_gust_remaining = 0.0
+	_practice_exit_timer = -1.0
+	_bird_warning_played = false
+	_tension_warning_played = false
+	_lesson_note = ""
+	_lesson_note_timer = 0.0
 	hud.set_paused(false)
 	hud.hide_win()
 	hud.hide_toast()
 	hud.hide_countdown_bar()
 	hud.hide_wire_countdown_bar()
+	hud.hide_lean_arrows()
+	hud.hide_tension_callout()
+	hud.hide_fall_card()
+	hud.hide_lesson()
 	gust_flag.hide()
+	best_marker.hide()
 	gust_snow.emitting = false
 	gust_snow.hide()
 	_snow_gust_active = false
@@ -362,7 +491,42 @@ func _restart() -> void:
 	_sky_stage = 0.0
 	_update_atmosphere(0.0)
 	hud.show_caption("")
-	_show_tower_title()
+
+
+func _on_lesson_done(lesson: String) -> void:
+	# The gust, bird and tension lessons already showed PASS for their last answer.
+	if lesson == "step" or lesson == "balance":
+		hud.show_toast("PASS", 1.0)
+		_play_sfx("pass")
+
+
+func _on_lesson_started(lesson: String) -> void:
+	_lesson_note_timer = 0.0
+	hud.show_toast(String(LESSON_TITLES[lesson]), 2.0, 34)
+
+
+func _on_practice_done() -> void:
+	hud.show_toast("PRACTICE COMPLETE", PRACTICE_EXIT_DELAY, 34)
+	_play_sfx("win")
+	_practice_exit_timer = PRACTICE_EXIT_DELAY
+
+
+## Playtest issue 8: a fall felt like a personal failure. Show how far the player got
+## on this rope and keep their best step, which the marker on the rope also shows.
+func _record_fall_progress() -> void:
+	var index := rules.tower - 1
+	var reached := rules.step
+	var previous: int = best_steps[index]
+	best_steps[index] = maxi(previous, reached)
+	var note := "Your marker is on the rope now. Walk past it next time."
+	if previous > 0:
+		if reached > previous:
+			note = "New best on this rope. Your marker moved forward."
+		elif reached == previous:
+			note = "You matched your best on this rope."
+		else:
+			note = "Your best on this rope is step %d. The marker shows it." % previous
+	hud.show_fall_card(reached, Rules.STEPS_PER_TOWER, best_steps[index], note)
 
 
 func _start_fall() -> void:
@@ -394,7 +558,9 @@ func _lean_input() -> float:
 	return Input.get_axis("lean_left", "lean_right")
 
 
-func _gust_response_input() -> int:
+## -1 or 1 only on the frame a lean starts. Gusts and birds both take this as the
+## answer, so a lean held for balance never answers an event by accident.
+func _lean_press_input() -> int:
 	if Input.is_action_just_pressed("lean_left"):
 		return -1
 	if Input.is_action_just_pressed("lean_right"):
@@ -419,9 +585,11 @@ func _update_step(dt: float) -> void:
 		if rules.step == 1 and not rules.on_rope:
 			rules.reach_rope()
 		if step_result == "tower":
+			best_steps[rules.tower - 2] = Rules.STEPS_PER_TOWER
 			rules.reach_tower()
 			_show_tower_title()
 		elif step_result == "won":
+			best_steps[Rules.TOWER_COUNT - 1] = Rules.STEPS_PER_TOWER
 			best_time = minf(best_time, rules.finish_time)
 			hud.show_win(rules.finish_time, rules.falls, best_time)
 			_play_sfx("win")
@@ -445,7 +613,7 @@ func _update_walker(dt: float) -> void:
 		var falling_y := fall_start_position.y - 0.5 * FALL_GRAVITY * fall_elapsed * fall_elapsed
 		feet.y = maxf(RESPAWN_FEET_Y, falling_y)
 		feet.x = fall_start_position.x + rules.fall_dir * fall_elapsed * 3.0
-		if falling_y <= RESPAWN_FEET_Y:
+		if falling_y <= RESPAWN_FEET_Y or (rules.practice and fall_elapsed >= PRACTICE_FALL_TIME):
 			fall_ready_to_respawn = true
 	walker.position = feet
 	walker.rotation.z = -rules.tilt * deg_to_rad(30.0)
@@ -623,8 +791,131 @@ func _update_gust_visual() -> void:
 	if rules.state != "walking" or not rules.on_rope:
 		return
 	if rules.wind_phase == "cue" or rules.wind_phase == "react":
-		gust_flag.position.x = float(rules.wind_flag_side) * 4.5
+		_place_gust_flag(rules.wind_flag_side)
 		gust_flag.show()
+
+
+## Playtest issue 3: the flag sat near the stuntman with its cloth always pointing
+## right, so a flag on the left could be read as "on the right". The flag now stands
+## the same distance to either side of the stuntman, just past the pole tip, and its
+## cloth always points away from him. Everything about the cue names one side.
+func _place_gust_flag(side: int) -> void:
+	var anchor := camera.to_local(walker.global_position + Vector3(0.0, POLE_WAIST_Y, 0.0))
+	var centre_x := anchor.x * GUST_FLAG_DEPTH / maxf(1.0, -anchor.z)
+	# In a narrow window both flags move in by the same amount, so the cloth stays on
+	# screen and the two sides stay the same distance from the stuntman.
+	var viewport_size := get_viewport().get_visible_rect().size
+	var half_width := GUST_FLAG_DEPTH * tan(deg_to_rad(camera.fov * 0.5)) * viewport_size.x / maxf(1.0, viewport_size.y)
+	var offset := clampf(half_width - GUST_FLAG_CLOTH_WIDTH - absf(centre_x), GUST_FLAG_MIN_OFFSET, GUST_FLAG_OFFSET)
+	gust_flag.position = Vector3(centre_x + float(side) * offset, GUST_FLAG_HEIGHT, -GUST_FLAG_DEPTH)
+	gust_flag.rotation.y = PI if side < 0 else 0.0
+
+
+## On-screen help that sits beside the stuntman: the lean arrows, the wire tension
+## warning, the warning sounds and the practice prompt.
+func _update_guidance() -> void:
+	var walking := mode == "walking" and rules.state == "walking" and rules.on_rope and not paused
+	var anchor := Vector2.ZERO
+	var anchor_visible := false
+	var chest := walker.global_position + Vector3(0.0, POLE_WAIST_Y, 0.0)
+	if not camera.is_position_behind(chest):
+		anchor = camera.unproject_position(chest)
+		anchor_visible = true
+	# Lean arrows: three arrows on the side to lean to while an answer is open.
+	var lean_direction := 0
+	var window_age := 0.0
+	if walking:
+		if rules.wind_phase == "react":
+			lean_direction = -rules.wind_flag_side
+			window_age = Rules.WIND_RESPONSE_TIME - rules.wind_timer
+		elif rules.birds_enabled() and rules.bird_phase == "warn":
+			lean_direction = rules.bird_dir
+			window_age = Rules.BIRD_WARN - rules.bird_timer
+	var strength := _lean_arrow_strength()
+	var delay := _lean_arrow_delay()
+	if lean_direction != 0 and strength > 0.0 and window_age >= delay and anchor_visible:
+		hud.show_lean_arrows(anchor, lean_direction, strength, window_age - delay)
+	else:
+		hud.hide_lean_arrows()
+	# Wire tension warning beside the stuntman, with a sound when it first shows.
+	var tension_warning := walking and rules.tension_enabled() and rules.tension >= Rules.TENSION_WARNING_START
+	if tension_warning and anchor_visible:
+		hud.show_tension_callout(anchor, rules.tension)
+	else:
+		hud.hide_tension_callout()
+	if tension_warning and not _tension_warning_played:
+		_play_sfx("warning")
+	_tension_warning_played = tension_warning
+	# A short warning sound just before the birds arrive.
+	if walking and rules.birds_enabled() and rules.bird_phase == "approach" and rules.bird_timer <= BIRD_WARNING_LEAD and not _bird_warning_played:
+		_bird_warning_played = true
+		_play_sfx("warning")
+	if mode == "walking" and rules.practice:
+		var prompt := _lesson_prompt()
+		var header := "PRACTICE %d / %d     %s" % [rules.lesson + 1, Rules.PRACTICE_LESSONS.size(), LESSON_TITLES[rules.lesson_kind()]]
+		hud.show_lesson(header, String(prompt[0]), rules.lesson_progress, rules.lesson_goal(), bool(prompt[1]))
+	else:
+		hud.hide_lesson()
+
+
+func _lean_arrow_strength() -> float:
+	return 1.0 if rules.practice else float(LEAN_ARROW_STRENGTH[rules.tower - 1])
+
+
+func _lean_arrow_delay() -> float:
+	return 0.0 if rules.practice else float(LEAN_ARROW_DELAY[rules.tower - 1])
+
+
+## The practice prompt says what to do, which key to use and how fast. It switches to
+## the exact key while an answer is open. Returns [text, urgent].
+func _lesson_prompt() -> Array:
+	if rules.practice_complete:
+		return ["Practice complete. The real crossing starts now.", false]
+	if rules.lesson_pause > 0.0:
+		if rules.lesson + 1 < Rules.PRACTICE_LESSONS.size():
+			return ["Well done. Next: %s." % String(LESSON_TITLES[Rules.PRACTICE_LESSONS[rules.lesson + 1]]).to_lower(), false]
+		return ["Well done. That was the last lesson.", false]
+	if rules.state == "falling":
+		return ["A fall in practice costs nothing.", false]
+	if _lesson_note_timer > 0.0:
+		return [_lesson_note, false]
+	match rules.lesson_kind():
+		"gust":
+			if rules.wind_phase == "cue":
+				return ["Flag on the %s. Get ready to lean %s." % [_side_word(rules.wind_flag_side), _side_word(-rules.wind_flag_side)], false]
+			if rules.wind_phase == "react":
+				return ["Lean %s now: press %s!" % [_side_word(-rules.wind_flag_side), _lean_key(-rules.wind_flag_side)], true]
+		"birds":
+			if rules.bird_phase == "warn":
+				return ["The centre bird points %s: press %s now!" % [_side_word(rules.bird_dir), _lean_key(rules.bird_dir)], true]
+		"tension":
+			if rules.tension >= Rules.TENSION_COUNTDOWN_START:
+				return ["Press SPACE now, before the bar runs out!", true]
+			if rules.tension >= Rules.TENSION_WARNING_START:
+				return ["Press SPACE to release the tension.", true]
+	return [String(LESSON_PROMPTS[rules.lesson_kind()]), false]
+
+
+func _side_word(side: int) -> String:
+	return "LEFT" if side < 0 else "RIGHT"
+
+
+func _lean_key(side: int) -> String:
+	return "Q" if side < 0 else "P"
+
+
+## The best-distance marker sits on the rope at the furthest step the player reached
+## on this crossing before a fall. It hides once they walk past it.
+func _update_best_marker() -> void:
+	var best := 0
+	if mode == "walking" and not rules.practice and rules.state != "won":
+		best = best_steps[rules.tower - 1]
+	if best < 1 or best >= Rules.STEPS_PER_TOWER or rules.step >= best:
+		best_marker.hide()
+		return
+	var progress := (Rules.tower_z(rules.tower) - Rules.ROPE_START_OFFSET - Rules.step_z(rules.tower, best)) / Rules.ROPE_LENGTH
+	best_marker.position = _rope_point(rules.tower, progress, Rules.rope_at(visual_z))
+	best_marker.show()
 
 
 func _update_reaction_timer() -> void:
@@ -745,7 +1036,7 @@ func _update_camera(dt: float) -> void:
 	var focus := walker.position
 	var desired_position := focus + Vector3(7.0, 5.5, 15.0)
 	var desired_look := focus + Vector3(0.0, 1.0, -12.0)
-	if mode == "intro":
+	if mode == "intro" or mode == "story":
 		var progress := clampf(intro_elapsed / INTRO_DURATION, 0.0, 1.0)
 		desired_position = INTRO_START_POSITION.lerp(desired_position, progress)
 		desired_look = INTRO_START_LOOK.lerp(desired_look, progress)
@@ -809,7 +1100,10 @@ func _update_hud() -> void:
 				"Wind": cue = "Watch for the flag"
 				"Birds": cue = "Watch for the birds"
 				"Tension": cue = "Tension: %.0f%%" % [rules.tension * 100.0]
-	hud.show_status(rules.tower, rules.step, Rules.STEPS_PER_TOWER, rules.stage_kind(), rules.tilt, cue, rules.tension, rules.time)
+	if rules.practice:
+		hud.show_practice_status(rules.lesson + 1, Rules.PRACTICE_LESSONS.size(), String(LESSON_TITLES[rules.lesson_kind()]), rules.tilt, "A fall keeps your place here", rules.tension, rules.lesson_kind() == "tension")
+	else:
+		hud.show_status(rules.tower, rules.step, Rules.STEPS_PER_TOWER, rules.stage_kind(), rules.tilt, cue, rules.tension, rules.time)
 	var space_action := ""
 	if mode == "walking" and not paused:
 		if rules.state == "falling" and fall_elapsed > 0.0:
@@ -997,8 +1291,9 @@ func _build_world() -> void:
 	camera.add_child(gust_flag)
 	var flag_mesh := gust_flag.find_child("Flag", true, false) as MeshInstance3D
 	if flag_mesh != null:
-		flag_mesh.set_surface_override_material(0, _material(Color("7c829e")))
-		flag_mesh.set_surface_override_material(1, _material(Color("ff6a58")))
+		flag_mesh.set_surface_override_material(0, _flag_material(Color("7c829e"), FLAG_POLE_NIGHT_GLOW))
+		flag_mesh.set_surface_override_material(1, _flag_material(Color("ff6a58"), FLAG_NIGHT_GLOW))
+	_build_best_marker()
 	_build_rooftop_skyscrapers()
 	_build_cityscape()
 	_build_city_ground()
@@ -1100,6 +1395,59 @@ func _build_world() -> void:
 		add_child(star)
 
 
+## Playtest issue 4: the flag could not be seen at night. Like the birds, it gets an
+## emission that the atmosphere scales with darkness, plus a bright outline shell that
+## fades in as the sky darkens.
+func _flag_material(color: Color, night_glow: float) -> StandardMaterial3D:
+	var material := _material(color)
+	material.emission_enabled = true
+	material.emission = color
+	material.emission_energy_multiplier = night_glow * _lit_source_glow_factor
+	_emissive_materials.append({"material": material, "energy": night_glow})
+	var outline := StandardMaterial3D.new()
+	outline.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	outline.cull_mode = BaseMaterial3D.CULL_FRONT
+	outline.grow = true
+	outline.grow_amount = FLAG_OUTLINE_GROW
+	outline.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	outline.albedo_color = Color(FLAG_OUTLINE_COLOR.r, FLAG_OUTLINE_COLOR.g, FLAG_OUTLINE_COLOR.b, _lit_source_glow_factor)
+	_halo_materials.append({"material": outline, "color": FLAG_OUTLINE_COLOR})
+	material.next_pass = outline
+	return material
+
+
+func _build_best_marker() -> void:
+	best_marker = Node3D.new()
+	best_marker.name = "Best Distance Marker"
+	add_child(best_marker)
+	var band := MeshInstance3D.new()
+	band.name = "Band"
+	var band_mesh := CylinderMesh.new()
+	band_mesh.top_radius = 0.16
+	band_mesh.bottom_radius = 0.16
+	band_mesh.height = 0.45
+	band.mesh = band_mesh
+	band.rotation.x = PI * 0.5
+	band.material_override = _material(BEST_MARKER_COLOR, true)
+	best_marker.add_child(band)
+	var stem := _city_box(best_marker, Vector3(0.0, 0.7, 0.0), Vector3(0.07, 1.2, 0.07), BEST_MARKER_COLOR, true)
+	stem.name = "Stem"
+	var tag := Label3D.new()
+	tag.name = "Tag"
+	tag.text = "BEST"
+	tag.font_size = 64
+	tag.pixel_size = 0.018
+	tag.outline_size = 20
+	tag.modulate = BEST_MARKER_COLOR
+	tag.outline_modulate = Color("111124")
+	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.shaded = false
+	tag.double_sided = true
+	tag.position = Vector3(0.0, 1.95, 0.0)
+	best_marker.add_child(tag)
+	best_marker.hide()
+
+
 func _build_walker_visual() -> void:
 	var path := "res://assets/grab3d/elderly-man-rigged.glb"
 	if ResourceLoader.exists(path):
@@ -1150,9 +1498,11 @@ func _place_kenney_decor() -> void:
 	var decorations := Node3D.new()
 	decorations.name = "Kenney Holiday Decorations"
 	add_child(decorations)
-	_add_kenney_model(decorations, "bench", Vector3(-3.8, FEET_Y - 0.7, Rules.tower_z(5) - 4.0), 1.7)
+	# The bench and presents wait on the finish roof, where the story says they are.
+	var finish_z := Rules.tower_z(Rules.TOWER_COUNT + 1)
+	_add_kenney_model(decorations, "bench", Vector3(-3.8, FEET_Y - 0.7, finish_z - 4.0), 1.7)
 	for x in [-2.8, 2.8]:
-		_add_kenney_model(decorations, "present-a-cube", Vector3(x, FEET_Y - 0.7, Rules.tower_z(5) - 5.5), 1.3)
+		_add_kenney_model(decorations, "present-a-cube", Vector3(x, FEET_Y - 0.7, finish_z - 5.5), 1.3)
 
 
 func _add_kenney_model(parent: Node3D, model_name: String, at: Vector3, model_scale: float) -> void:
@@ -1658,6 +2008,9 @@ func _install_input_actions() -> void:
 	_add_key("release", KEY_E)
 	_add_key("pause_run", KEY_ESCAPE)
 	_add_key("restart_run", KEY_R)
+	_add_key("skip_practice", KEY_ENTER)
+	_add_key("skip_practice", KEY_KP_ENTER)
+	_add_joy_button("skip_practice", JOY_BUTTON_Y)
 	_add_joy_button("step", JOY_BUTTON_A)
 	_add_joy_button("release", JOY_BUTTON_X)
 	_add_joy_button("pause_run", JOY_BUTTON_START)
